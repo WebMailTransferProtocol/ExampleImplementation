@@ -19,12 +19,12 @@ function IsValidAddress( $address ) {
 		: $serverBase;
 		$url = 'https://' . $serverBase;
 		$parsed = parse_url( $url );
-		if( IsValidUsername( $localpart ) 
-			&& $host === strtolower( $host ) 
-			&& false !== $parsed 
-			&& isset( $parsed['host'] ) 
-			&& !isset( $parsed['query'] ) 
-			&& !isset( $parsed['fragment'] ) 
+		if( IsValidUsername( $localpart )
+			&& $host === strtolower( $host )
+			&& false !== $parsed
+			&& isset( $parsed['host'] )
+			&& !isset( $parsed['query'] )
+			&& !isset( $parsed['fragment'] )
 			&& false !== filter_var( $url, FILTER_VALIDATE_URL )
 		) {
 			$returnValue = true;
@@ -171,24 +171,65 @@ function QueryCache( $key ) {
 				';
 				break;
 			}
+			case 'addressOrphanDelete': {
+				$query = '
+					DELETE FROM messageAddresses
+					WHERE messageId NOT IN ( SELECT messageId FROM messages )
+				';
+				break;
+			}
+			case 'attachmentOrphanDelete': {
+				$query = '
+					DELETE FROM attachments
+					WHERE hash NOT IN ( SELECT attachmentHash FROM messageAttachments )
+				';
+				break;
+			}
+			case 'messageOrphanDelete': {
+				$query = '
+					DELETE FROM messages
+					WHERE messageId NOT IN ( SELECT messageId FROM messageRecipients )
+					AND messageId NOT IN ( SELECT messageId FROM outgoing )
+				';
+				break;
+			}
+			case 'outgoingCount': {
+				$query = '
+					SELECT COUNT(*) AS count FROM outgoing
+					WHERE lastAttempt IS NULL
+					OR :threshold >= lastAttempt
+				';
+				break;
+			}
+			case 'outgoingLastAttemptUpdate': {
+				$query = '
+					UPDATE outgoing
+					SET lastAttempt = :now
+					WHERE lastAttempt IS NULL OR :threshold >= lastAttempt
+					ORDER BY lastAttempt ASC
+					LIMIT 1
+				';
+				break;
+			}
+			case 'outgoingLastAttemptedOn': {
+				$query = '
+					SELECT o.messageId, o.secret, o.address AS recipient,
+					       m.sender, m.date, m.subject, m.content,
+					       md.value AS thread
+					FROM   outgoing o
+					JOIN   messages m ON m.messageId = o.messageId
+					LEFT JOIN messageMetadata md
+					       ON md.messageId = m.messageId AND md.name = "thread"
+					WHERE  o.lastAttempt = :now
+				';
+				break;
+			}
 			case 'deliverQuery': {
 				$query = '
 					SELECT o.secret, m.sender, m.date AS messageDate, m.subject, m.content
 					FROM   outgoing o
 					JOIN   messages m ON m.messageId = o.messageId
 					WHERE  o.messageId = :messageId AND o.address = :recipient
-				';
-				break;
-			}
-			case 'cronOutgoing': {
-				$query = '
-					SELECT o.messageId, o.secret, m.sender, m.date, m.subject, m.content,
-					       o.address AS recipient, md.value AS thread
-					FROM   outgoing o
-					JOIN   messages m ON m.messageId = o.messageId
-					LEFT JOIN messageMetadata md
-					       ON md.messageId = m.messageId AND md.name = "thread"
-					WHERE  o.lastAttempt IS NULL OR :now >= ( o.lastAttempt + :interval )
 				';
 				break;
 			}
@@ -238,6 +279,12 @@ function QueryCache( $key ) {
 	return $GLOBALS['cache'][ $key ];
 }
 
+function GarbageCollect() {
+	QueryCache( 'addressOrphanDelete' )->execute();
+	QueryCache( 'attachmentOrphanDelete' )->execute();
+	QueryCache( 'messageOrphanDelete' )->execute();
+}
+
 function RecipientAdd( $messageId, $recipient ) {
 	$returnValue = true;
 	$statement = QueryCache( 'recipientCheck' );
@@ -277,7 +324,7 @@ function Bounce( $user, $type, $messageId, $thread, $subject, $date, $recipient 
 			break;
 		}
 		case 'size': {
-			$message = 'Delivery to `' . $recipient . '` is rejected because is too big.';
+			$message = 'Delivery to `' . $recipient . '` is rejected because it is too big.';
 			break;
 		}
 		case 'attachment': {
@@ -393,10 +440,11 @@ function Incoming( $body ) {
 	$returnValue = array( 'status' => 400, 'type' => 'json', 'data' => array( 'error' => 'Bad request' ) );
 
 	$json = json_decode( $body, true );
-	if( !( empty( $json['from'] ) 
-		|| empty( $json['recipient'] ) 
-		|| empty( $json['messageId'] ) 
-		|| empty( $json['secret'] ) )
+	if( strlen( $body ) <= constant( 'MESSAGE_SIZE_LIMIT' ) ) {
+		if( !( empty( $json['from'] )
+			|| empty( $json['recipient'] )
+			|| empty( $json['messageId'] )
+			|| empty( $json['secret'] ) )
 	) {
 		if( IsValidAddress( $json['from'] ) && IsValidAddress( $json['recipient'] ) ) {
 			if( IsValidUUID( $json['messageId'] ) ) {
@@ -464,7 +512,7 @@ function Incoming( $body ) {
 														array(
 															':messageId' => $json['messageId'],
 															':recipient' => $json['recipient']
-														) 
+														)
 													);
 													$returnValue['status'] = 200;
 													$returnValue['data'] = 'Message delivered successfully.';
@@ -504,6 +552,9 @@ function Incoming( $body ) {
 			}
 		}
 	}
+	} else {
+		$returnValue = array( 'status' => 413, 'type' => 'json', 'data' => array( 'error' => 'Message too large' ) );
+	}
 
 	return $returnValue;
 }
@@ -519,7 +570,7 @@ function Deliver( $messageId, $secret, $recipient ) {
 
 				if( $row ) {
 					$secretDecoded = base64_decode( strtr( $secret, '-_', '+/' ) . str_repeat( '=', ( 4 - strlen( $secret ) % 4 ) % 4 ), true );
-					if( hash_equals( $row['secret'], $secretDecoded ) ) {
+					if( ( false !== $secretDecoded ) && hash_equals( $row['secret'], $secretDecoded ) ) {
 						$params = array( ':messageId' => $messageId );
 						$statement = QueryCache( 'addressByMessageId' );
 						$statement->execute( $params );
@@ -590,144 +641,136 @@ function Deliver( $messageId, $secret, $recipient ) {
 }
 
 function Cron() {
-	$returnValue = array( 'status' => 200, 'type' => 'json', 'data' => array( 'processed' => 0, 'delivered' => 0, 'deleted' => 0 ) );
+	$returnValue = array( 'status' => 200, 'type' => 'json', 'data' => array( 'pending' => 0 ) );
+
+	// Purge old dedup log
 	$cutoff = date( 'c', strtotime( '-7 days' ) );
 	QueryCache( 'logIncomingCleanup' )->execute( array( ':cutoff' => $cutoff ) );
 
-	$statement = QueryCache( 'cronOutgoing' );
-	$statement->bindValue( ':now', time(), PDO::PARAM_INT );
-	$statement->bindValue( ':interval', RETRY_INTERVAL, PDO::PARAM_INT );
-	$statement->execute();
-	$messages = $statement->fetchAll( PDO::FETCH_ASSOC );
+	$intervalUs = RETRY_INTERVAL * 1000000;
 
-	foreach( $messages as $message ) {
-		$returnValue[ 'data' ][ 'processed' ]++;
-		if( 7 * 24 * 3600 > time() - strtotime( $message['date'] ) ) {
-			$messageSize = strlen( $message['content'] ?? '' );
-			$statement = QueryCache( 'attachmentByMessageId' );
-			$statement->execute( array( ':messageId' => $message['messageId'] ) );
-			$hasAttachments = false;
-			foreach( $statement->fetchAll( PDO::FETCH_ASSOC ) as $attachment ) {
-				$messageSize += strlen( $attachment['content'] );
-				$hasAttachments = true;
-			}
+	// Count eligible outgoing rows
+	$now = microtime( true ) * 1000000;
+	$threshold = $now - $intervalUs;
+	$countRows = QueryCache( 'outgoingCount' );
+	$countRows->bindValue( ':threshold', sprintf( '%.0f', $threshold ), PDO::PARAM_STR );
+	$countRows->execute();
+	$count = (int) $countRows->fetch( PDO::FETCH_ASSOC )['count'];
 
-			$recipientBase = substr( $message['recipient'], strpos( $message['recipient'], '@' ) + 1 );
-			$baseUrl = 'https://' . $recipientBase . '/wmtp/';
+	if( 0 < $count ) {
+		$lastAttemptUpdate = QueryCache( 'outgoingLastAttemptUpdate' );
+		$lastAttemptUpdate->bindValue( ':now',       sprintf( '%.0f', $now ),        PDO::PARAM_STR );
+		$lastAttemptUpdate->bindValue( ':threshold', sprintf( '%.0f', $threshold ), PDO::PARAM_STR );
+		$lastAttemptUpdate->execute();
+		$count = $lastAttemptUpdate->rowCount();
 
-			$versionResponse = call_user_func( $GLOBALS['http'], 'GET', $baseUrl . '?action=version' );
-			if( isset( $versionResponse['status'] ) && ( 200 === $versionResponse['status'] ) ) {
-				$versionBody = json_decode( $versionResponse['body'], true );
-				$formats = isset( $versionBody['messageBodyFormats'] ) ? $versionBody['messageBodyFormats'] : array();
-				$sizeLimit = isset( $versionBody['messageSizeLimit'] ) ? (int) $versionBody['messageSizeLimit'] : 10485760;
-				$protocols = isset( $versionBody['protocols'] ) ? $versionBody['protocols'] : array();
+		if( 0 < $count ) {
+			// SELECT the claimed row back by lastAttempt stamp
+			$lastUpdated = QueryCache( 'outgoingLastAttemptedOn' );
+			$lastUpdated->bindValue( ':now', sprintf( '%.0f', $now ), PDO::PARAM_STR );
+			$lastUpdated->execute();
+			$message = $lastUpdated->fetch( PDO::FETCH_ASSOC );
+
+			if( $message ) {
 				$thread = isset( $message['thread'] ) ? $message['thread'] : $message['messageId'];
-				if( in_array( '1.0', $protocols ) ) {
-					if( $messageSize <= $sizeLimit ) {
-						$supportsAttachments = ( isset( $versionBody['attachments'] ) && $versionBody['attachments'] );
-						if( !$hasAttachments || ( $supportsAttachments && in_array( 'multipart/mixed', $formats ) ) ) {
-							$incomingBody = json_encode(
-								array(
-									'from' => $message['sender'],
-									'messageId' => $message['messageId'],
-									'recipient' => $message['recipient'],
-									'secret' => rtrim( strtr( base64_encode( $message['secret'] ), '+/', '-_' ), '=' ),
-								) 
-							);
 
-							$incomingResponse = call_user_func( $GLOBALS['http'], 'POST', $baseUrl . '?action=incoming', $incomingBody, array( 'Content-Type: application/json' ) );
+				if( 7 * 24 * 3600 > time() - strtotime( $message['date'] ) ) {
+					$messageSize = strlen( $message['content'] ?? '' );
+					$attachmentStmt = QueryCache( 'attachmentByMessageId' );
+					$attachmentStmt->execute( array( ':messageId' => $message['messageId'] ) );
+					$hasAttachments = false;
+					foreach( $attachmentStmt->fetchAll( PDO::FETCH_ASSOC ) as $attachment ) {
+						$messageSize += strlen( $attachment['content'] );
+						$hasAttachments = true;
+					}
 
-							if( $incomingResponse && ( 200 === $incomingResponse['status'] ) ) {
-								QueryCache( 'outgoingDelete' )->execute(
-									array(
-										':messageId' => $message['messageId'],
-										':address' => $message['recipient']
-									)
-								);
-								$returnValue[ 'data' ][ 'delivered' ]++;
-							} else {
-								$lastAttempt = time();
-								if( $incomingResponse && ( 429 === $incomingResponse['status'] ) ) {
-									if( preg_match( '/^Retry-After:\s*(.+)$/mi', $incomingResponse['headers'], $raMatch ) ) {
-										$raValue = trim( $raMatch[1] );
-										if( is_numeric( $raValue ) ) {
-													// Eligibility: now >= lastAttempt + RETRY_INTERVAL
-													// To retry at (now + raValue): lastAttempt = now + raValue - RETRY_INTERVAL
-													// If raValue < RETRY_INTERVAL, lastAttempt is in the past -> retried immediately
-													$lastAttempt = time() + (int) $raValue - RETRY_INTERVAL;
-										} else {
-											$parsed = strtotime( $raValue );
-											if( false !== $parsed ) {
-												$lastAttempt = $parsed - RETRY_INTERVAL;
+					$recipientBase = substr( $message['recipient'], strpos( $message['recipient'], '@' ) + 1 );
+					$baseUrl = 'https://' . $recipientBase . '/wmtp/';
+					$versionResponse = call_user_func( $GLOBALS['http'], 'GET', $baseUrl . '?action=version' );
+
+					if( isset( $versionResponse['status'] ) && ( 200 === $versionResponse['status'] ) ) {
+						$versionBody = json_decode( $versionResponse['body'], true );
+						$formats = isset( $versionBody['messageBodyFormats'] ) ? $versionBody['messageBodyFormats'] : array();
+						$sizeLimit = isset( $versionBody['messageSizeLimit'] ) ? (int) $versionBody['messageSizeLimit'] : 10485760;
+						$protocols = isset( $versionBody['protocols'] ) ? $versionBody['protocols'] : array();
+
+						if( in_array( '1.0', $protocols ) ) {
+							if( $messageSize <= $sizeLimit ) {
+								$supportsAttachments = ( isset( $versionBody['attachments'] ) && $versionBody['attachments'] );
+								if( !$hasAttachments || ( $supportsAttachments && in_array( 'multipart/mixed', $formats ) ) ) {
+									$incomingBody = json_encode( array(
+										'from' => $message['sender'],
+										'messageId' => $message['messageId'],
+										'recipient' => $message['recipient'],
+										'secret' => rtrim( strtr( base64_encode( $message['secret'] ), '+/', '-_' ), '=' ),
+									) );
+									$incomingResponse = call_user_func( $GLOBALS['http'], 'POST',
+										$baseUrl . '?action=incoming', $incomingBody,
+										array( 'Content-Type: application/json' )
+									);
+									if( $incomingResponse && ( 200 === $incomingResponse['status'] ) ) {
+										QueryCache( 'outgoingDelete' )->execute( array(
+											':messageId' => $message['messageId'],
+											':address' => $message['recipient']
+										) );
+									} else {
+										if( $incomingResponse && ( 429 === $incomingResponse['status'] ) ) {
+											if( preg_match( '/^Retry-After:\s*(.+)$/mi', $incomingResponse['headers'], $raMatch ) ) {
+												$retryAfter = trim( $raMatch[1] );
+												if( !is_numeric( $retryAfter ) ) {
+													$retryAfter = strtotime( $retryAfter );
+												}
+												$retryAfter = (int) $retryAfter;
+												// raValue in seconds -> convert to microseconds
+												$lastAttempt = $now + 1000000 * max( 0, ( $retryAfter - RETRY_INTERVAL ) );
+												$lastAttemptUpdate = QueryCache( 'lastAttemptUpdate' );
+												$lastAttemptUpdate->bindValue( ':now', sprintf( '%.0f', $lastAttempt ), PDO::PARAM_STR );
+												$lastAttemptUpdate->bindValue( ':messageId', $message['messageId'] );
+												$lastAttemptUpdate->bindValue( ':address', $message['recipient'] );
+												$lastAttemptUpdate->execute();
 											}
 										}
 									}
+								} else {
+									BounceAndDelete(
+										$message['sender'], 'attachment',
+										$message['messageId'], $thread,
+										$message['subject'], $message['date'], $message['recipient']
+									);
 								}
-								$stmt = QueryCache( 'lastAttemptUpdate' );
-								$stmt->bindValue( ':now', $lastAttempt, PDO::PARAM_INT );
-								$stmt->bindValue( ':messageId', $message['messageId'] );
-								$stmt->bindValue( ':address', $message['recipient'] );
-								$stmt->execute();
+							} else {
+								BounceAndDelete(
+									$message['sender'], 'size',
+									$message['messageId'], $thread,
+									$message['subject'], $message['date'], $message['recipient']
+								);
 							}
 						} else {
 							BounceAndDelete(
-								$message['sender'],
-								'attachment',
-								$message['messageId'],
-								$thread,
-								$message['subject'],
-								$message['date'],
-								$message['recipient']
+								$message['sender'], 'version',
+								$message['messageId'], $thread,
+								$message['subject'], $message['date'], $message['recipient']
 							);
-							$returnValue[ 'data' ][ 'deleted' ]++;
 						}
-					} else {
-						BounceAndDelete(
-							$message['sender'],
-							'size',
-							$message['messageId'],
-							$thread,
-							$message['subject'],
-							$message['date'],
-							$message['recipient']
-						);
-						$returnValue[ 'data' ][ 'deleted' ]++;
 					}
 				} else {
 					BounceAndDelete(
-						$message['sender'],
-						'version',
-						$message['messageId'],
-						$thread,
-						$message['subject'],
-						$message['date'],
-						$message['recipient']
+						$message['sender'], 'giveup',
+						$message['messageId'], $thread,
+						$message['subject'], $message['date'], $message['recipient']
 					);
-					$returnValue[ 'data' ][ 'deleted' ]++;
 				}
-			} else {
-				QueryCache( 'lastAttemptUpdate' )->execute(
-					array(
-						':now' => time(),
-						':messageId' => $message['messageId'],
-						':address' => $message['recipient']
-					)
-				);
 			}
-		} else {
-			$thread = isset( $message['thread'] ) ? $message['thread'] : $message['messageId'];
-			BounceAndDelete(
-				$message['sender'],
-				'giveup',
-				$message['messageId'],
-				$thread,
-				$message['subject'],
-				$message['date'],
-				$message['recipient']
-			);
-			$returnValue[ 'data' ][ 'deleted' ]++;
 		}
+		$returnValue = array(
+			'status' => 302,
+			'type' => 'redirect',
+			'location' => '?action=cron'
+		);
+	} else {
+		GarbageCollect();
 	}
+
 	return $returnValue;
 }
 
@@ -747,7 +790,7 @@ function VerifySignature( $tokenSecret, $data, $attachments, $hashes = array() )
 	usort(
 		$attachmentSigs, function ( $a, $b ) {
 			return strcmp( $a['name'], $b['name'] );
-		} 
+		}
 	);
 	ksort( $msgFields );
 	$msgFields['attachments'] = $attachmentSigs;
@@ -775,11 +818,11 @@ function Send( $contentType, $rawBody ) {
 				$filenames = array_column( $attachments, 'filename' );
 				if( count( $filenames ) === count( array_unique( $filenames ) ) ) {
 					if( isset( $data['messageId'] ) && IsValidUUID( $data['messageId'] ) && isset( $data['from'] ) && isset( $data['to'] ) && isset( $data['authentication'] ) ) {
-						if( isset( $data['authentication']['method'] ) 
-							&& ( 'token' === $data['authentication']['method'] ) 
-							&& isset( $data['authentication']['id'] ) 
-							&& isset( $data['authentication']['signature'] ) 
-							&& isset( $data['authentication']['hash'] ) 
+						if( isset( $data['authentication']['method'] )
+							&& ( 'token' === $data['authentication']['method'] )
+							&& isset( $data['authentication']['id'] )
+							&& isset( $data['authentication']['signature'] )
+							&& isset( $data['authentication']['hash'] )
 							&& isset( $data['authentication']['timestamp'] )
 						) {
 							$subject = isset( $data['subject'] ) ? $data['subject'] : null;
@@ -1091,25 +1134,31 @@ if( !defined( 'WMTP_TEST' ) ) {
 					$response = Version();
 					break;
 				}
-				case 'incoming': {
+			case 'incoming': {
+				$response = array( 'status' => 413, 'type' => 'json', 'data' => array( 'error' => 'Message too large' ) );
+				if( empty( $_SERVER['CONTENT_LENGTH'] ) || ( constant( 'MESSAGE_SIZE_LIMIT' ) >= (int) $_SERVER['CONTENT_LENGTH'] ) ) {
 					$response = Incoming( file_get_contents( 'php://input' ) );
-					break;
 				}
-				case 'deliver': {
-					$response = Deliver(
-						isset( $_GET['messageId'] ) ? $_GET['messageId'] : null,
-						isset( $_GET['secret'] ) ? $_GET['secret'] : null,
-						isset( $_GET['recipient'] ) ? $_GET['recipient'] : null
-					);
-					break;
-				}
-				case 'send': {
+				break;
+			}
+			case 'deliver': {
+				$response = Deliver(
+					isset( $_GET['messageId'] ) ? $_GET['messageId'] : null,
+					isset( $_GET['secret'] ) ? $_GET['secret'] : null,
+					isset( $_GET['recipient'] ) ? $_GET['recipient'] : null
+				);
+				break;
+			}
+			case 'send': {
+				$response = array( 'status' => 413, 'type' => 'json', 'data' => array( 'error' => 'Message too large' ) );
+				if( empty( $_SERVER['CONTENT_LENGTH'] ) || ( constant( 'MESSAGE_SIZE_LIMIT' ) >= (int) $_SERVER['CONTENT_LENGTH'] ) ) {
 					$response = Send(
 						isset( $_SERVER['CONTENT_TYPE'] ) ? $_SERVER['CONTENT_TYPE'] : '',
 						file_get_contents( 'php://input' )
 					);
-					break;
 				}
+				break;
+			}
 				case 'cron': {
 					$response = Cron();
 					break;

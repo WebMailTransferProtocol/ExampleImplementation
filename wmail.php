@@ -181,7 +181,7 @@ if( defined( 'WMAIL_TEST' ) || ( null !== $serverAddress ) ) {
 					messageId   TEXT      NOT NULL REFERENCES messages( messageId ),
 					address     TEXT      NOT NULL,
 					secret      BLOB      NOT NULL,
-					lastAttempt INTEGER,
+					lastAttempt BIGINT,
 					PRIMARY KEY( messageId, address )
 				)',
 				'logIncoming' => 'CREATE TABLE IF NOT EXISTS logIncoming (
@@ -1637,7 +1637,7 @@ if( !defined( 'WMAIL_TEST' ) ) {
 								</script>
 		<?php } else { ?>
 								<div class="sidebar-version"><a href="https://github.com/WebMailTransferProtocol/RFC" target="_blank">Based
-										on RFC 1.6</a></div>
+										on RFC 1.7</a></div>
 		<?php } ?>
 						</nav>
 						<main class="pure-u-1 pure-u-md-3-4">
@@ -2154,7 +2154,7 @@ if( !defined( 'WMAIL_TEST' ) ) {
 						<td><%= esc( e.subject || '(no subject)' ) %></td>
 						<td><%= esc( e.recipient ) %></td>
 						<td><%= esc( new Date( e.messageDate ).toLocaleString() ) %></td>
-						<td><%= e.lastAttempt ? esc( new Date( e.lastAttempt * 1000 ).toLocaleString() ) : 'Pending' %></td>
+						<td><%= e.lastAttempt ? esc( new Date( e.lastAttempt / 1000 ).toLocaleString() ) : 'Pending' %></td>
 					</tr>
 				<% } %>
 				<% if( !entries.length ) { %>
@@ -2378,9 +2378,6 @@ if( !defined( 'WMAIL_TEST' ) ) {
 					localStorage.setItem( 'wm_theme', this.value );
 				} );
 			} );
-
-			// Poor man's cron
-			fetch( location.protocol + '//' + SERVER_BASE + '/wmtp/?action=cron' ).catch( () => {} );
 
 			// Hamburger + backdrop
 			const hamburger = document.getElementById( 'hamburger' );
@@ -2953,6 +2950,23 @@ if( !defined( 'WMAIL_TEST' ) ) {
 			<?php } ?>
 						</main>
 					</div>
+<?php if( 'install' !== $data['page'] ) { ?>
+					<script>
+( () => {
+	let cronRunning = false;
+	const cronTick = () => {
+		if( !cronRunning ) {
+			cronRunning = true;
+			fetch( '<?php echo dirname( $_SERVER["SCRIPT_NAME"] ); ?>/?action=cron' ).catch( () => {} ).finally( () => {
+				cronRunning = false;
+			} );
+		}
+	};
+	cronTick();
+	setInterval( cronTick, 5 * 60 * 1000 );
+} )();
+					</script>
+<?php } ?>
 				</body>
 				</html>
 		<?php
